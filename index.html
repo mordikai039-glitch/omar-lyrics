@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#02040a">
+<title>Omar Lyrics</title>
+<style>
+:root{color-scheme:dark;--accent:#38bdf8}
+*{box-sizing:border-box}
+body{margin:0;min-height:100dvh;background:radial-gradient(#081226,#02040a 75%) fixed;color:#f5f5f5;font-family:system-ui,sans-serif}
+main,#lyrics{min-height:100dvh;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:14px;text-align:center;
+  padding:calc(24px + env(safe-area-inset-top)) 24px calc(24px + env(safe-area-inset-bottom))}
+[hidden]{display:none!important}
+input,button{font:inherit;width:100%;max-width:340px;padding:13px;border-radius:10px;border:1px solid #fff3;background:#0b1730;color:#fff}
+button.primary{background:var(--accent);color:#02040a;border:0;font-weight:700}
+p{max-width:340px;margin:0;line-height:1.5;opacity:.8;overflow-wrap:anywhere}
+#line{font-size:clamp(34px,11vw,72px);font-weight:700;line-height:1.2;text-transform:lowercase}
+#line span{display:inline-block;margin:0 .14em;text-shadow:0 0 24px var(--accent);animation:in .45s both}
+@keyframes in{from{opacity:0;transform:translateY(.3em) scale(.9)}}
+#close{position:fixed;top:calc(12px + env(safe-area-inset-top));right:12px;width:48px}
+#info{position:fixed;bottom:calc(14px + env(safe-area-inset-bottom));font-size:13px;padding:0 16px}
+@media(prefers-reduced-motion:reduce){#line span{animation-name:fade}@keyframes fade{from{opacity:0}}}
+</style>
+</head>
+<body>
+<main id="home">
+  <h1>Omar Lyrics</h1>
+  <div id="setup">
+    <p>Paste your Spotify Client ID. Add this exact address as a Redirect URI in your Spotify app:</p>
+    <p id="uri"></p>
+  </div>
+  <input id="cid" placeholder="Spotify Client ID" autocomplete="off" autocapitalize="off">
+  <button id="login" class="primary">Connect Spotify</button>
+  <button id="open" class="primary" hidden>Show lyrics</button>
+  <button id="logout" hidden>Disconnect</button>
+  <p id="msg" role="status"></p>
+</main>
+<section id="lyrics" hidden>
+  <button id="close" aria-label="Close lyrics">✕</button>
+  <div id="line" dir="auto" aria-live="polite"></div>
+  <p id="info"></p>
+</section>
+<script>
+const $ = id => document.getElementById(id);
+const redirect = location.origin + location.pathname;
+const store = {
+  get: k => { try { return localStorage.getItem("omar-lyrics-" + k); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem("omar-lyrics-" + k, v); } catch {} },
+  del: k => { try { localStorage.removeItem("omar-lyrics-" + k); } catch {} }
+};
+const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+
+function refreshHome() {
+  const on = !!store.get("refresh");
+  ["setup","cid","login"].forEach(id => $(id).hidden = on);
+  $("open").hidden = $("logout").hidden = !on;
+}
+
+async function login() {
+  const cid = $("cid").value.trim();
+  if (!cid) return void ($("msg").textContent = "Enter your Client ID first.");
+  if (!crypto.subtle) return void ($("msg").textContent = "Open this page over https.");
+  const verifier = b64(crypto.getRandomValues(new Uint8Array(48)));
+  const challenge = b64(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+  store.set("cid", cid); store.set("verifier", verifier);
+  location.href = "https://accounts.spotify.com/authorize?" + new URLSearchParams({
+    client_id: cid, response_type: "code", redirect_uri: redirect,
+    scope: "user-read-currently-playing", code_challenge_method: "S256", code_challenge: challenge
+  });
+}
+
+async function getToken(params) {
+  const res = await fetch("https://accounts.spotify.com/api/token", {
+    method: "POST", body: new URLSearchParams({ client_id: store.get("cid"), ...params })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    if (data.error === "invalid_grant") { store.del("refresh"); refreshHome(); }
+    throw new Error("Sign-in failed. Connect Spotify again.");
+  }
+  store.set("access", data.access_token);
+  store.set("expires", Date.now() + (data.expires_in - 60) * 1000);
+  if (data.refresh_token) store.set("refresh", data.refresh_token);
+}
+
+let session = 0, pollTimer, drawTimer, lock;
+let trackId, lines, index, base = 0, baseAt = 0, playing = false;
+const now = () => (base + (playing ? Date.now() - baseAt : 0)) / 1000;
+
+async function loadLyrics(track, run) {
+  lines = []; index = -2; $("line").textContent = "";
+  const res = await fetch("https://lrclib.net/api/get?" + new URLSearchParams({
+    track_name: track.name, artist_name: track.artists[0].name,
+    album_name: track.album.name, duration: Math.round(track.duration_ms / 1000)
+  }));
+  const data = res.ok ? await res.json() : {};
+  if (run !== session || track.id !== trackId) return;
+  lines = (data.syncedLyrics || "").split("\n").map(s => {
+    const m = s.match(/^\[(\d+):([\d.]+)\](.*)/);
+    return m && { t: m[1] * 60 + +m[2], text: m[3].trim() };
+  }).filter(Boolean);
+  if (!lines.length) $("line").textContent = "No synced lyrics";
+}
+
+async function poll(run) {
+  let wait = 3000;
+  try {
+    if (Date.now() > +store.get("expires")) await getToken({ grant_type: "refresh_token", refresh_token: store.get("refresh") });
+    const sent = Date.now();
+    const res = await fetch("https://api.spotify.com/v1/me/player/currently-playing", {
+      headers: { Authorization: "Bearer " + store.get("access") }
+    });
+    if (run !== session) return;
+    if (res.status === 429) wait = (+res.headers.get("Retry-After") || 10) * 1000;
+    else if (res.status === 401) store.set("expires", 0);
+    else if (res.status === 403) throw new Error("Spotify refused access. Check Premium and User Management.");
+    else {
+      const data = res.status === 200 ? await res.json() : null;
+      const track = data?.item;
+      if (!track || data.currently_playing_type !== "track") {
+        playing = false; trackId = null; lines = [];
+        $("line").textContent = "Play a song"; $("info").textContent = "";
+      } else {
+        base = data.progress_ms; playing = data.is_playing;
+        baseAt = (sent + Date.now()) / 2;
+        $("info").textContent = track.name + " · " + track.artists.map(a => a.name).join(", ");
+        if (track.id !== trackId) { trackId = track.id; await loadLyrics(track, run); }
+      }
+    }
+  } catch (e) { $("info").textContent = e.message; }
+  if (run === session) pollTimer = setTimeout(poll, wait, run);
+}
+
+function draw() {
+  if (lines?.length) {
+    const t = now();
+    let i = -1;
+    while (i + 1 < lines.length && lines[i + 1].t <= t) i++;
+    if (i !== index) {
+      index = i;
+      const words = i < 0 ? [] : lines[i].text.split(/\s+/);
+      const span = Math.min((lines[i + 1]?.t ?? t + 4) - (lines[i]?.t ?? t), words.length * .5) * .8;
+      $("line").replaceChildren(...words.flatMap((w, n) => {
+        const el = document.createElement("span");
+        el.textContent = w;
+        el.style.animationDelay = (lines[i].t + span * n / words.length - t) + "s";
+        return [el, " "];
+      }));
+    }
+  }
+  drawTimer = setTimeout(draw, 150);
+}
+
+function stop() {
+  session++; clearTimeout(pollTimer); clearTimeout(drawTimer);
+  lock?.release().catch(() => {}); lock = null;
+}
+async function start() {
+  stop();
+  trackId = null; lines = [];
+  const run = session;
+  poll(run); draw();
+  try {
+    const l = await navigator.wakeLock?.request("screen");
+    if (run === session) lock = l; else l?.release();
+  } catch {}
+}
+function show() {
+  $("home").hidden = true; $("lyrics").hidden = false;
+  history.pushState(null, "");
+  start();
+}
+function hide() { stop(); $("lyrics").hidden = true; $("home").hidden = false; }
+
+$("login").onclick = login;
+$("open").onclick = show;
+$("close").onclick = () => history.back();
+$("logout").onclick = () => { ["refresh","access","expires"].forEach(store.del); refreshHome(); };
+addEventListener("popstate", hide);
+addEventListener("keydown", e => { if (e.key === "Escape" && !$("lyrics").hidden) history.back(); });
+document.addEventListener("visibilitychange", () => {
+  if ($("lyrics").hidden) return;
+  document.hidden ? stop() : start();
+});
+
+(async () => {
+  $("uri").textContent = redirect;
+  $("cid").value = store.get("cid") || "";
+  const code = new URLSearchParams(location.search).get("code");
+  if (code) {
+    history.replaceState(null, "", redirect);
+    try { await getToken({ grant_type: "authorization_code", code, redirect_uri: redirect, code_verifier: store.get("verifier") }); }
+    catch (e) { $("msg").textContent = e.message; }
+  }
+  refreshHome();
+})();
+</script>
+</body>
+</html>
