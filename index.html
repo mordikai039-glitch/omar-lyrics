@@ -2,198 +2,257 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#02040a">
-<title>Omar Lyrics</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Omar Lyrics 3D</title>
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@700&display=swap" rel="stylesheet">
 <style>
-:root{color-scheme:dark;--accent:#38bdf8}
-*{box-sizing:border-box}
-body{margin:0;min-height:100dvh;background:radial-gradient(#081226,#02040a 75%) fixed;color:#f5f5f5;font-family:system-ui,sans-serif}
-main,#lyrics{min-height:100dvh;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:14px;text-align:center;
-  padding:calc(24px + env(safe-area-inset-top)) 24px calc(24px + env(safe-area-inset-bottom))}
-[hidden]{display:none!important}
-input,button{font:inherit;width:100%;max-width:340px;padding:13px;border-radius:10px;border:1px solid #fff3;background:#0b1730;color:#fff}
-button.primary{background:var(--accent);color:#02040a;border:0;font-weight:700}
-p{max-width:340px;margin:0;line-height:1.5;opacity:.8;overflow-wrap:anywhere}
-#line{font-size:clamp(34px,11vw,72px);font-weight:700;line-height:1.2;text-transform:lowercase}
-#line span{display:inline-block;margin:0 .14em;text-shadow:0 0 24px var(--accent);animation:in .45s both}
-@keyframes in{from{opacity:0;transform:translateY(.3em) scale(.9)}}
-#close{position:fixed;top:calc(12px + env(safe-area-inset-top));right:12px;width:48px}
-#info{position:fixed;bottom:calc(14px + env(safe-area-inset-bottom));font-size:13px;padding:0 16px}
-@media(prefers-reduced-motion:reduce){#line span{animation-name:fade}@keyframes fade{from{opacity:0}}}
+body{margin:0;overflow:hidden;background:#02040a;color:#fff;font:13px system-ui,sans-serif}
+canvas{display:block}
+#ui{position:fixed;left:10px;bottom:10px;max-width:calc(100% - 20px);display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;background:#000a;padding:10px;border-radius:10px;transition:opacity .5s}
+#ui.idle{opacity:0;pointer-events:none}
+#ui input,#ui button{font:inherit;accent-color:#38bdf8}
+#title{width:100%}
 </style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
 </head>
 <body>
-<main id="home">
-  <h1>Omar Lyrics</h1>
-  <div id="setup">
-    <p>Paste your Spotify Client ID. Add this exact address as a Redirect URI in your Spotify app:</p>
-    <p id="uri"></p>
-  </div>
-  <input id="cid" placeholder="Spotify Client ID" autocomplete="off" autocapitalize="off">
-  <button id="login" class="primary">Connect Spotify</button>
-  <button id="open" class="primary" hidden>Show lyrics</button>
-  <button id="logout" hidden>Disconnect</button>
-  <p id="msg" role="status"></p>
-</main>
-<section id="lyrics" hidden>
-  <button id="close" aria-label="Close lyrics">✕</button>
-  <div id="line" dir="auto" aria-live="polite"></div>
-  <p id="info"></p>
-</section>
-<script>
+<div id="ui">
+  <div id="title">demo mode</div>
+  <button id="play">Pause</button>
+  <input id="seek" type="range" min="0" max="30" step=".1" value="0" aria-label="timeline">
+  <input id="cid" placeholder="Spotify Client ID">
+  <button id="connect">Connect Spotify</button>
+  <label>Delay <input id="delay" type="range" min="-10" max="10" step=".1" value="0"> <b id="dv">0.0s</b></label>
+  <button id="sync">Sync line (S)</button>
+  <label><input id="emph" type="checkbox" checked> Emphasis</label>
+  <label>Blur <input id="blur" type="range" min="0" max="1" step=".1" value=".4"></label>
+  <label>Roll <input id="roll" type="range" min="0" max="1" step=".1" value=".5"></label>
+  <label>Particles <input id="dust" type="range" min="0" max="1" step=".1" value="1"></label>
+</div>
+<script type="module">
+import * as THREE from "three";
+import {EffectComposer} from "three/addons/postprocessing/EffectComposer.js";
+import {RenderPass} from "three/addons/postprocessing/RenderPass.js";
+import {UnrealBloomPass} from "three/addons/postprocessing/UnrealBloomPass.js";
+import {AfterimagePass} from "three/addons/postprocessing/AfterimagePass.js";
+import {OutputPass} from "three/addons/postprocessing/OutputPass.js";
+
 const $ = id => document.getElementById(id);
-const redirect = location.origin + location.pathname;
-const store = {
-  get: k => { try { return localStorage.getItem("omar-lyrics-" + k); } catch { return null; } },
-  set: (k, v) => { try { localStorage.setItem("omar-lyrics-" + k, v); } catch {} },
-  del: k => { try { localStorage.removeItem("omar-lyrics-" + k); } catch {} }
-};
-const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+const V = (x=0,y=0,z=0) => new THREE.Vector3(x,y,z);
+const rnd = n => (Math.random()*2-1)*n;
 
-function refreshHome() {
-  const on = !!store.get("refresh");
-  ["setup","cid","login"].forEach(id => $(id).hidden = on);
-  $("open").hidden = $("logout").hidden = !on;
-}
+// ---------- scene ----------
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,1.5));
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x02040a,.035);
+const camera = new THREE.PerspectiveCamera(55,1,.1,200);
+camera.position.set(0,0,8);
 
-async function login() {
-  const cid = $("cid").value.trim();
-  if (!cid) return void ($("msg").textContent = "Enter your Client ID first.");
-  if (!crypto.subtle) return void ($("msg").textContent = "Open this page over https.");
-  const verifier = b64(crypto.getRandomValues(new Uint8Array(48)));
-  const challenge = b64(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
-  store.set("cid", cid); store.set("verifier", verifier);
-  location.href = "https://accounts.spotify.com/authorize?" + new URLSearchParams({
-    client_id: cid, response_type: "code", redirect_uri: redirect,
-    scope: "user-read-currently-playing", code_challenge_method: "S256", code_challenge: challenge
-  });
+function glowTexture(color){
+  const c=document.createElement("canvas"); c.width=c.height=64;
+  const g=c.getContext("2d"), r=g.createRadialGradient(32,32,0,32,32,32);
+  r.addColorStop(0,color); r.addColorStop(1,"transparent");
+  g.fillStyle=r; g.fillRect(0,0,64,64);
+  return new THREE.CanvasTexture(c);
 }
+const bg = document.createElement("canvas"); bg.width=bg.height=256;
+const bx = bg.getContext("2d"), bgr = bx.createRadialGradient(128,128,0,128,128,180);
+bgr.addColorStop(0,"#081226"); bgr.addColorStop(1,"#02040a"); bx.fillStyle=bgr; bx.fillRect(0,0,256,256);
+scene.background = new THREE.CanvasTexture(bg);
+scene.background.colorSpace = THREE.SRGBColorSpace;
 
-async function getToken(params) {
-  const res = await fetch("https://accounts.spotify.com/api/token", {
-    method: "POST", body: new URLSearchParams({ client_id: store.get("cid"), ...params })
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    if (data.error === "invalid_grant") { store.del("refresh"); refreshHome(); }
-    throw new Error("Sign-in failed. Connect Spotify again.");
-  }
-  store.set("access", data.access_token);
-  store.set("expires", Date.now() + (data.expires_in - 60) * 1000);
-  if (data.refresh_token) store.set("refresh", data.refresh_token);
-}
-
-let session = 0, pollTimer, drawTimer, lock;
-let trackId, lines, index, base = 0, baseAt = 0, playing = false;
-const now = () => (base + (playing ? Date.now() - baseAt : 0)) / 1000;
-
-async function loadLyrics(track, run) {
-  lines = []; index = -2; $("line").textContent = "";
-  const res = await fetch("https://lrclib.net/api/get?" + new URLSearchParams({
-    track_name: track.name, artist_name: track.artists[0].name,
-    album_name: track.album.name, duration: Math.round(track.duration_ms / 1000)
-  }));
-  const data = res.ok ? await res.json() : {};
-  if (run !== session || track.id !== trackId) return;
-  lines = (data.syncedLyrics || "").split("\n").map(s => {
-    const m = s.match(/^\[(\d+):([\d.]+)\](.*)/);
-    return m && { t: m[1] * 60 + +m[2], text: m[3].trim() };
-  }).filter(Boolean);
-  if (!lines.length) $("line").textContent = "No synced lyrics";
-}
-
-async function poll(run) {
-  let wait = 3000;
-  try {
-    if (Date.now() > +store.get("expires")) await getToken({ grant_type: "refresh_token", refresh_token: store.get("refresh") });
-    const sent = Date.now();
-    const res = await fetch("https://api.spotify.com/v1/me/player/currently-playing", {
-      headers: { Authorization: "Bearer " + store.get("access") }
-    });
-    if (run !== session) return;
-    if (res.status === 429) wait = (+res.headers.get("Retry-After") || 10) * 1000;
-    else if (res.status === 401) store.set("expires", 0);
-    else if (res.status === 403) throw new Error("Spotify refused access. Check Premium and User Management.");
-    else {
-      const data = res.status === 200 ? await res.json() : null;
-      const track = data?.item;
-      if (!track || data.currently_playing_type !== "track") {
-        playing = false; trackId = null; lines = [];
-        $("line").textContent = "Play a song"; $("info").textContent = "";
-      } else {
-        base = data.progress_ms; playing = data.is_playing;
-        baseAt = (sent + Date.now()) / 2;
-        $("info").textContent = track.name + " · " + track.artists.map(a => a.name).join(", ");
-        if (track.id !== trackId) { trackId = track.id; await loadLyrics(track, run); }
-      }
-    }
-  } catch (e) { $("info").textContent = e.message; }
-  if (run === session) pollTimer = setTimeout(poll, wait, run);
-}
-
-function draw() {
-  if (lines?.length) {
-    const t = now();
-    let i = -1;
-    while (i + 1 < lines.length && lines[i + 1].t <= t) i++;
-    if (i !== index) {
-      index = i;
-      const words = i < 0 ? [] : lines[i].text.split(/\s+/);
-      const span = Math.min((lines[i + 1]?.t ?? t + 4) - (lines[i]?.t ?? t), words.length * .5) * .8;
-      $("line").replaceChildren(...words.flatMap((w, n) => {
-        const el = document.createElement("span");
-        el.textContent = w;
-        el.style.animationDelay = (lines[i].t + span * n / words.length - t) + "s";
-        return [el, " "];
-      }));
-    }
-  }
-  drawTimer = setTimeout(draw, 150);
-}
-
-function stop() {
-  session++; clearTimeout(pollTimer); clearTimeout(drawTimer);
-  lock?.release().catch(() => {}); lock = null;
-}
-async function start() {
-  stop();
-  trackId = null; lines = [];
-  const run = session;
-  poll(run); draw();
-  try {
-    const l = await navigator.wakeLock?.request("screen");
-    if (run === session) lock = l; else l?.release();
-  } catch {}
-}
-function show() {
-  $("home").hidden = true; $("lyrics").hidden = false;
-  history.pushState(null, "");
-  start();
-}
-function hide() { stop(); $("lyrics").hidden = true; $("home").hidden = false; }
-
-$("login").onclick = login;
-$("open").onclick = show;
-$("close").onclick = () => history.back();
-$("logout").onclick = () => { ["refresh","access","expires"].forEach(store.del); refreshHome(); };
-addEventListener("popstate", hide);
-addEventListener("keydown", e => { if (e.key === "Escape" && !$("lyrics").hidden) history.back(); });
-document.addEventListener("visibilitychange", () => {
-  if ($("lyrics").hidden) return;
-  document.hidden ? stop() : start();
+const dot = glowTexture("#fff");
+const clouds = [[.05,"#ffffff",1100],[.15,"#a5d8ff",650],[.45,"#60a5fa",250]].map(([size,color,n])=>{
+  const pos = new Float32Array(n*3).map((_,i)=>rnd(i%3===2?30:18));
+  const geo = new THREE.BufferGeometry(); geo.setAttribute("position",new THREE.BufferAttribute(pos,3));
+  const p = new THREE.Points(geo,new THREE.PointsMaterial({size,color,map:dot,transparent:true,opacity:size>.3?.3:.8,depthWrite:false}));
+  p.frustumCulled=false; scene.add(p); return p;
+});
+const flareMap = glowTexture("#38bdf8");
+const flares = [0,1,2,3].map(i=>{
+  const s=new THREE.Sprite(new THREE.SpriteMaterial({map:flareMap,opacity:.09,transparent:true,blending:THREE.AdditiveBlending,depthWrite:false,fog:false}));
+  s.scale.setScalar(12+i*3); s.userData.off=V(i%2?9:-9,rnd(5),-18-i*5); scene.add(s); return s;
 });
 
-(async () => {
-  $("uri").textContent = redirect;
-  $("cid").value = store.get("cid") || "";
-  const code = new URLSearchParams(location.search).get("code");
-  if (code) {
-    history.replaceState(null, "", redirect);
-    try { await getToken({ grant_type: "authorization_code", code, redirect_uri: redirect, code_verifier: store.get("verifier") }); }
-    catch (e) { $("msg").textContent = e.message; }
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene,camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth,innerHeight),.5,.5,.15);
+const trail = new AfterimagePass(0);
+composer.addPass(trail); composer.addPass(bloom); composer.addPass(new OutputPass());
+function resize(){
+  camera.aspect=innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth,innerHeight); composer.setSize(innerWidth,innerHeight);
+}
+addEventListener("resize",resize); resize();
+
+// ---------- lyrics ----------
+let words=[], lines=[], current=-1, arrived=0;
+function parseLrc(text){
+  return text.split("\n").map(s=>{const m=s.match(/^\[(\d+):([\d.]+)\](.*)/); return m&&{t:+m[1]*60 + +m[2],text:m[3].trim().toLowerCase()};}).filter(Boolean);
+}
+function load(lrc){
+  words.forEach(drop); words=[]; current=-1;
+  const all=parseLrc(lrc);
+  lines=all.filter(l=>l.text);
+  let pos=V(), lineNo=0;
+  const rolls=[0,0,.35,0,Math.PI/2,0,-.3,0,Math.PI,0,-Math.PI/2,0];
+  all.forEach((l,i)=>{
+    if(!l.text) return;
+    const list=l.text.split(/\s+/);
+    const weight=list.map(w=>(w.match(/[aeiouyاوي]+/g)||[1]).length+w.length*.15);
+    const sum=weight.reduce((a,b)=>a+b,0);
+    const span=Math.min(((all[i+1]?.t??l.t+4)-l.t)*.9,sum*.75);
+    const roll=rolls[lineNo++%rolls.length];
+    let t=l.t;
+    list.forEach((text,n)=>{
+      const gap=words.length?t-words.at(-1).t:0;
+      // each new word sits closer to the viewer, so earlier words stay visible behind it
+      pos=V(pos.x*.6+rnd(3.5), pos.y*.6+rnd(2.5), pos.z+6+Math.min(6,gap*3));
+      words.push({text,t,pos,roll,pitch:rnd(.2),yaw:rnd(.2),key:n===list.length-1||(text.length>4&&words.length%5===0)});
+      t+=span*weight[n]/sum;
+    });
+  });
+}
+function mesh(w){
+  if(w.mesh) return w.mesh;
+  const c=document.createElement("canvas"), g=c.getContext("2d"), font="700 160px Montserrat, sans-serif";
+  g.font=font; c.width=Math.ceil(g.measureText(w.text).width)+60; c.height=240;
+  g.font=font; g.fillStyle="#fff"; g.textAlign="center"; g.textBaseline="middle"; g.fillText(w.text,c.width/2,120);
+  const map=new THREE.CanvasTexture(c); map.colorSpace=THREE.SRGBColorSpace; map.anisotropy=8;
+  w.width=c.width/100;
+  w.mesh=new THREE.Mesh(new THREE.PlaneGeometry(w.width,2.4),new THREE.MeshBasicMaterial({map,transparent:true,depthWrite:false}));
+  w.mesh.position.copy(w.pos);
+  scene.add(w.mesh); return w.mesh;
+}
+function drop(w){
+  if(!w.mesh) return;
+  scene.remove(w.mesh); w.mesh.material.map.dispose(); w.mesh.material.dispose(); w.mesh.geometry.dispose(); w.mesh=null;
+}
+
+// ---------- clock and Spotify ----------
+let base=0, baseAt=performance.now(), playing=true, live=false, trackId=null, duration=30;
+const clock = () => base+(playing?(performance.now()-baseAt)/1000:0);
+const setClock = (t,p=playing) => { base=t; playing=p; baseAt=performance.now(); };
+const DEMO="[00:01.00]the city sleeps beneath the blue\n[00:05.00]i keep the light on just for you\n[00:09.50]every word i never said\n[00:13.50]is floating somewhere overhead\n[00:18.00]so stay a little while\n[00:22.00]until the morning finds us\n[00:27.00]";
+const key="omar-lyrics-", get=k=>localStorage.getItem(key+k), set=(k,v)=>localStorage.setItem(key+k,v);
+const redirect=location.origin+location.pathname;
+const b64=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+$("cid").value=get("cid")||"";
+$("connect").onclick=async()=>{
+  const id=$("cid").value.trim();
+  if(!id||!crypto.subtle) return $("title").textContent="Enter your Client ID and use the https link.";
+  const verifier=b64(crypto.getRandomValues(new Uint8Array(48)));
+  set("cid",id); set("verifier",verifier);
+  location.href="https://accounts.spotify.com/authorize?"+new URLSearchParams({client_id:id,response_type:"code",redirect_uri:redirect,scope:"user-read-currently-playing",code_challenge_method:"S256",code_challenge:b64(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(verifier)))});
+};
+async function token(params){
+  const r=await fetch("https://accounts.spotify.com/api/token",{method:"POST",body:new URLSearchParams({client_id:get("cid"),...params})});
+  const d=await r.json();
+  if(!r.ok){ localStorage.removeItem(key+"refresh"); throw new Error("Connect Spotify again."); }
+  set("access",d.access_token); set("expires",Date.now()+(d.expires_in-60)*1000);
+  if(d.refresh_token) set("refresh",d.refresh_token);
+}
+async function poll(){
+  let wait=2000;
+  try{
+    if(Date.now()>+get("expires")) await token({grant_type:"refresh_token",refresh_token:get("refresh")});
+    const sent=performance.now();
+    const r=await fetch("https://api.spotify.com/v1/me/player/currently-playing",{headers:{Authorization:"Bearer "+get("access")}});
+    if(r.status===429) wait=(+r.headers.get("Retry-After")||10)*1000;
+    else if(r.status===403) throw new Error("Spotify refused access. Check Premium and User Management.");
+    else if(r.status===401) set("expires",0);
+    else if(r.status===200){
+      const d=await r.json(), tr=d.item;
+      if(tr&&d.currently_playing_type==="track"){
+        live=true; duration=tr.duration_ms/1000;
+        setClock(d.progress_ms/1000+(d.is_playing?(performance.now()-sent)/2000:0),d.is_playing);
+        if(tr.id!==trackId){
+          trackId=tr.id; load("");
+          $("title").textContent=tr.name+" · "+tr.artists.map(a=>a.name).join(", ");
+          showDelay(get("delay:"+tr.id)??0);
+          const res=await fetch("https://lrclib.net/api/get?"+new URLSearchParams({track_name:tr.name,artist_name:tr.artists[0].name,album_name:tr.album.name,duration:Math.round(duration)}));
+          const found=res.ok?(await res.json()).syncedLyrics:null;
+          if(tr.id===trackId){ if(found) load(found); else $("title").textContent+=" · no synced lyrics"; }
+        }
+      }
+    }
+  }catch(e){ $("title").textContent=e.message; }
+  if(get("refresh")) setTimeout(poll,wait);
+}
+
+// ---------- controls ----------
+function showDelay(v){ $("delay").value=v; $("dv").textContent=(+v).toFixed(1)+"s"; }
+$("delay").oninput=()=>{ showDelay($("delay").value); if(trackId) set("delay:"+trackId,$("delay").value); };
+function sync(){
+  if(!lines.length) return;
+  const now=clock(), expect=now-$("delay").value;
+  const l=lines.reduce((a,b)=>Math.abs(b.t-expect)<Math.abs(a.t-expect)?b:a);
+  $("delay").value=now-l.t; $("delay").oninput();
+}
+$("sync").onclick=sync;
+addEventListener("keydown",e=>{ if(e.code==="KeyS"&&!e.ctrlKey&&e.target.id!=="cid") sync(); });
+$("play").onclick=()=>{ setClock(clock(),!playing); $("play").textContent=playing?"Pause":"Play"; };
+$("seek").oninput=()=>setClock(+$("seek").value);
+let idle;
+const wake=()=>{ $("ui").classList.remove("idle"); clearTimeout(idle); idle=setTimeout(()=>$("ui").classList.add("idle"),3000); };
+["pointermove","pointerdown","keydown"].forEach(e=>addEventListener(e,wake)); wake();
+
+// ---------- camera and animation ----------
+const goalQ=new THREE.Quaternion(), euler=new THREE.Euler();
+let last=performance.now();
+renderer.setAnimationLoop(time=>{
+  const dt=Math.min((time-last)/1000,.05); last=time;
+  if(!live&&clock()>30) setClock(0);
+  const t=clock()-$("delay").value;
+  if(!live) $("seek").value=clock();
+  const i=words.findLastIndex(w=>w.t<=t);
+  if(i!==current){ current=i; arrived=time; }
+  const active=words[Math.max(i,0)];
+  words.forEach((w,n)=>{
+    if(i<0&&n===0) return;
+    if(n>i||n<i-22) return drop(w);
+    const m=mesh(w);
+    m.rotation.set(w.pitch,w.yaw,w.roll*$("roll").value*2);
+    m.material.color.set(w.key&&$("emph").checked?"#38bdf8":"#ffffff");
+    m.material.opacity=n===i?Math.min(1,(time-arrived)/150):.55;
+  });
+  const before=camera.position.clone(), turn=camera.quaternion.clone();
+  if(active){
+    mesh(active).visible=i>=0;
+    goalQ.setFromEuler(euler.set(active.pitch,active.yaw,active.roll*$("roll").value*2));
+    const tan=Math.tan(THREE.MathUtils.degToRad(27.5));
+    const dist=Math.max(active.width/(2*tan*camera.aspect*.5),2.4/(2*tan*.28));
+    const held=(time-arrived)/1000;
+    const goal=V(Math.sin(time/1700)*.15,Math.cos(time/2100)*.12,dist-Math.min(.7,held*.2)).applyQuaternion(goalQ).add(active.pos);
+    const fast=words[i+1]&&words[i+1].t-active.t<.35;
+    const k=1-Math.exp(-dt*(fast?12:6));
+    camera.position.lerp(goal,k); camera.quaternion.slerp(goalQ,k);
   }
-  refreshHome();
+  const speed=(camera.position.distanceTo(before)+camera.quaternion.angleTo(turn)*4)/Math.max(dt,.001);
+  camera.fov+=(55+Math.min(13,speed*.3)-camera.fov)*.12; camera.updateProjectionMatrix();
+  trail.uniforms.damp.value=Math.min(.8,speed/40)*$("blur").value*1.4;
+  clouds.forEach(c=>{
+    const a=c.geometry.attributes.position.array, z=camera.position.z;
+    for(let n=2;n<a.length;n+=3){ while(a[n]>z+10) a[n]-=60; while(a[n]<z-50) a[n]+=60; }
+    c.geometry.attributes.position.needsUpdate=true;
+    c.geometry.setDrawRange(0,Math.floor(a.length/3*$("dust").value));
+  });
+  flares.forEach(f=>f.position.copy(camera.position).add(f.userData.off));
+  composer.render();
+});
+
+(async()=>{
+  await document.fonts.load("700 160px Montserrat").catch(()=>{});
+  load(DEMO);
+  const code=new URLSearchParams(location.search).get("code");
+  if(code){
+    history.replaceState(null,"",redirect);
+    try{ await token({grant_type:"authorization_code",code,redirect_uri:redirect,code_verifier:get("verifier")}); }
+    catch(e){ $("title").textContent=e.message; }
+  }
+  if(get("refresh")){ $("title").textContent="Spotify connected. Play a song."; poll(); }
 })();
 </script>
 </body>
